@@ -24,12 +24,14 @@ local function find_dirs()
 			".git",
 		}
 	else
-		-- TODO: This needs trailing slash
+		-- I do not recommend using 'find'
 		cmd = { "find", ".", "-type", "d" }
 	end
 
 	return finders.new_oneshot_job(cmd, {
 		entry_maker = function(line)
+			-- This makes
+			line = line:gsub("^%./", ""):gsub("/+$", "")
 			return {
 				value = line,
 				display = line,
@@ -83,7 +85,6 @@ function M.create_file(opts)
 			return
 		end
 
-		-- local path = folder .. "/" .. name
 		local path = folder .. name
 		vim.fn.mkdir(vim.fn.fnamemodify(path, ":h"), "p")
 
@@ -129,7 +130,6 @@ function M.move_file(opts)
 			name = new
 		end
 
-		-- local dst = folder .. "/" .. name
 		local dst = folder .. name
 		vim.fn.mkdir(folder, "p")
 
@@ -155,6 +155,9 @@ function M.setup(opts)
 	config.setup(opts)
 
 	local m = config.options.mappings
+
+	vim.api.nvim_create_user_command("CreateInFolder", M.create_file, {})
+	vim.api.nvim_create_user_command("MoveToFolder", M.move_file, {})
 
 	if m.create_file then
 		vim.keymap.set("n", m.create_file, M.create_file, {
