@@ -1,6 +1,7 @@
 local M = {}
 
-local config = require("file_ops.config")
+local config = require("mkmv.config")
+local fs = require("mkmv.fs")
 
 local pickers = require("telescope.pickers")
 local finders = require("telescope.finders")
@@ -8,63 +9,47 @@ local conf = require("telescope.config").values
 local actions = require("telescope.actions")
 local action_state = require("telescope.actions.state")
 
-local uv = vim.uv or vim.loop
-
 ------------------------------------------------------------
--- Helpers
+-- Recursive directory finder
 ------------------------------------------------------------
-
-local function get_dirs()
-	local results = {}
-	local cwd = vim.fn.getcwd()
-
-	local handle = uv.fs_scandir(cwd)
-	if not handle then
-		return results
+local function find_dirs()
+	local cmd
+	if vim.fn.executable("fd") == 1 then
+		cmd = {
+			"fd",
+			"--type",
+			"d",
+			-- "--hidden",
+			"--exclude",
+			".git",
+		}
+	else
+		-- TODO: This needs trailing slash
+		cmd = { "find", ".", "-type", "d" }
 	end
 
-	while true do
-		local name, t = uv.fs_scandir_next(handle)
-		if not name then
-			break
-		end
-		if t == "directory" then
-			table.insert(results, name)
-		end
-	end
-
-	table.sort(results)
-	return results
+	return finders.new_oneshot_job(cmd, {
+		entry_maker = function(line)
+			return {
+				value = line,
+				display = line,
+				ordinal = line,
+			}
+		end,
+	})
 end
 
-local function prompt(prompt_text, default)
-	return vim.fn.input({ prompt = prompt_text, default = default or "" })
-end
-
-local function split_filename(path)
-	local name = vim.fn.fnamemodify(path, ":t")
-	local base = vim.fn.fnamemodify(name, ":r")
-	local ext = vim.fn.fnamemodify(name, ":e")
-	return base, ext
-end
-
-------------------------------------------------------------
--- Telescope folder picker
-------------------------------------------------------------
-
-local function pick_folder(on_select)
+local function pick_folder(cb)
 	pickers
 		.new({}, {
 			prompt_title = "Select folder",
-			finder = finders.new_table({
-				results = get_dirs(),
-			}),
+			finder = find_dirs(),
 			sorter = conf.generic_sorter({}),
 			attach_mappings = function(_, map)
 				map("i", "<CR>", function(bufnr)
 					local entry = action_state.get_selected_entry()
 					actions.close(bufnr)
-					on_select(entry[1])
+					cb(vim.fn.fnamemodify(entry.value, ":p"))
 				end)
 				return true
 			end,
@@ -73,97 +58,113 @@ local function pick_folder(on_select)
 end
 
 ------------------------------------------------------------
+-- Helpers
+------------------------------------------------------------
+local function prompt(text, default)
+	return vim.fn.input({ prompt = text, default = default or "" })
+end
+
+local function split_filename(path)
+	local name = vim.fn.fnamemodify(path, ":t")
+	return vim.fn.fnamemodify(name, ":r"), vim.fn.fnamemodify(name, ":e")
+end
+
+------------------------------------------------------------
 -- Create file
 ------------------------------------------------------------
+function M.create_file(opts)
+	opts = vim.tbl_extend("force", {
+		write = config.options.write_empty_file_on_create,
+	}, opts or {})
 
-function M.create_file()
 	pick_folder(function(folder)
-		local filename = prompt("New file name: ")
-		if filename == "" then
-			vim.notify("File creation canceled", vim.log.levels.WARN)
+		local name = prompt("New file name: ")
+		if name == "" then
 			return
 		end
 
-		local fullpath = folder .. "/" .. filename
+		-- local path = folder .. "/" .. name
+		local path = folder .. name
+		vim.fn.mkdir(vim.fn.fnamemodify(path, ":h"), "p")
 
-		if vim.fn.filereadable(fullpath) == 1 then
-			vim.notify("File already exists", vim.log.levels.ERROR)
-			return
+		vim.cmd("keepalt keepjumps edit " .. vim.fn.fnameescape(path))
+
+		if opts.write then
+			vim.cmd.write()
 		end
-
-		vim.fn.mkdir(vim.fn.fnamemodify(fullpath, ":h"), "p")
-		vim.cmd.edit(fullpath)
 	end)
 end
 
 ------------------------------------------------------------
--- Move file
+-- Move file (undo-safe)
 ------------------------------------------------------------
-
 function M.move_file(opts)
 	opts = vim.tbl_extend("force", {
 		rename = config.options.rename_on_move,
 		include_extension = config.options.rename_include_extension,
 	}, opts or {})
 
-	local current = vim.api.nvim_buf_get_name(0)
-	if current == "" then
+	local src = vim.api.nvim_buf_get_name(0)
+	if src == "" then
 		vim.notify("No file to move", vim.log.levels.ERROR)
 		return
 	end
 
-	local base, ext = split_filename(current)
+	local base, ext = split_filename(src)
 
 	pick_folder(function(folder)
-		local target_name = vim.fn.fnamemodify(current, ":t")
+		local name = vim.fn.fnamemodify(src, ":t")
 
 		if opts.rename then
-			local default_name = opts.include_extension and target_name or base
-
-			local new_name = prompt("Rename to: ", default_name)
-			if new_name == "" then
-				vim.notify("Move canceled", vim.log.levels.WARN)
+			local default = opts.include_extension and name or base
+			local new = prompt("Rename to: ", default)
+			if new == "" then
 				return
 			end
 
 			if not opts.include_extension and ext ~= "" then
-				new_name = new_name .. "." .. ext
+				new = new .. "." .. ext
 			end
 
-			target_name = new_name
+			name = new
 		end
 
-		local target_path = folder .. "/" .. target_name
-
+		-- local dst = folder .. "/" .. name
+		local dst = folder .. name
 		vim.fn.mkdir(folder, "p")
-		vim.cmd.write()
-		vim.fn.rename(current, target_path)
 
-		vim.cmd.edit(target_path)
-		vim.notify("Moved to " .. target_path)
+		vim.cmd("silent write")
+
+		vim.cmd("undojoin | keepalt keepjumps edit " .. vim.fn.fnameescape(dst))
+
+		local ok, err = fs.move_file(src, dst)
+		if not ok then
+			vim.notify(err or "Move failed", vim.log.levels.ERROR)
+			return
+		end
+
+		vim.cmd("keepalt keepjumps edit " .. vim.fn.fnameescape(dst))
+		vim.notify("Moved to " .. dst)
 	end)
 end
 
 ------------------------------------------------------------
 -- Setup
 ------------------------------------------------------------
-
 function M.setup(opts)
 	config.setup(opts)
 
-	local maps = config.options.mappings
+	local m = config.options.mappings
 
-	if maps.create_file then
-		vim.keymap.set("n", maps.create_file, M.create_file, {
-			desc = "Create file (Telescope folder picker)",
+	if m.create_file then
+		vim.keymap.set("n", m.create_file, M.create_file, {
+			desc = "Create file (recursive folder picker)",
 		})
 	end
 
-	if maps.move_file then
-		vim.keymap.set("n", maps.move_file, function()
-			M.move_file()
-		end, {
-			desc = "Move file (Telescope folder picker)",
+	if m.move_file then
+		vim.keymap.set("n", m.move_file, M.move_file, {
+			desc = "Move file (recursive folder picker)",
 		})
 	end
 end
