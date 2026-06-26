@@ -154,22 +154,8 @@ end
 function M.setup(opts)
 	config.setup(opts)
 
-	local m = config.options.mappings
-
 	vim.api.nvim_create_user_command("CreateInFolder", M.create_file, {})
 	vim.api.nvim_create_user_command("MoveToFolder", M.move_file, {})
-
-	if m.create_file then
-		vim.keymap.set("n", m.create_file, M.create_file, {
-			desc = "Create file (recursive folder picker)",
-		})
-	end
-
-	if m.move_file then
-		vim.keymap.set("n", m.move_file, M.move_file, {
-			desc = "Move file (recursive folder picker)",
-		})
-	end
 end
 
 return M
